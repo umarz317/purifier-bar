@@ -19,7 +19,7 @@ enum MiIOError: LocalizedError {
 /// Xiaomi miIO local protocol over UDP 54321 (AES-128-CBC, key = md5(token)).
 final class MiIO: @unchecked Sendable {
     private let address: sockaddr_in
-    private let token: [UInt8]
+    let token: [UInt8]
     private let key: [UInt8]
     private let iv: [UInt8]
     private var deviceID: UInt32 = 0

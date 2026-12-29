@@ -47,7 +47,7 @@ final class Store {
     private var client: MiIO?
     private var loginTask: Task<Void, Never>?
     private var pendingSession: XiaomiCloud.Session?
-    /// Bumped on every change the user makes; readings that started before a change are dropped,
+    /// Bumped on every change the user makes and on connecting; readings that started earlier are dropped,
     /// so a slow in-flight read can't flip the UI back to the old value.
     private var writeGeneration = 0
 
@@ -119,9 +119,18 @@ final class Store {
         connect()
     }
 
-    func connect() {
+    /// `manual`: the IP and token were typed in, rather than coming from Mi Home sign-in.
+    func connect(manual: Bool = false) {
         do {
             client = try MiIO(host: host, token: token)
+            writeGeneration += 1
+            if manual, token != UserDefaults.standard.string(forKey: "token") {
+                // A different token is a different purifier, so drop everything tied to the previous one.
+                UserDefaults.standard.removeObject(forKey: "did")
+                name = ""
+                remote = nil
+                Keychain.delete()
+            }
             for (key, value) in ["host": host, "token": token, "name": name] {
                 UserDefaults.standard.set(value, forKey: key)
             }
@@ -140,14 +149,18 @@ final class Store {
     func refresh() async {
         guard let client else { return }
         let generation = writeGeneration
+        // Away from home, show the cloud reading first: the local attempt below takes seconds to
+        // time out, and only checks whether we're back.
+        let cloudFirst = viaCloud
+        var cloudWorked = false
+        if cloudFirst {
+            error = nil
+            cloudWorked = await refreshViaCloud(generation)
+        }
         do {
             let reading = try await Task.detached { try client.readState() }.value
             guard generation == writeGeneration else { return }
-            state = reading
-            error = nil
-            offline = false
-            viaCloud = false
-            lastSeen = Date()
+            showLocal(reading)
             if UserDefaults.standard.object(forKey: "did") == nil, client.id != 0 {
                 UserDefaults.standard.set(Int(client.id), forKey: "did")
             }
@@ -158,18 +171,33 @@ final class Store {
             }
         } catch MiIOError.timeout {
             log.notice("Local read timed out")
-            error = nil
-            if await rediscover() { return }
-            if await refreshViaCloud() { return }
+            guard generation == writeGeneration else { return }
+            if !cloudFirst { error = nil }
+            if let reading = await rediscover() {
+                if generation == writeGeneration { showLocal(reading) }
+                return
+            }
+            guard self.client === client else { return }  // another refresh found it first
+            if !cloudFirst { cloudWorked = await refreshViaCloud(generation) }
+            guard !cloudWorked, generation == writeGeneration else { return }
             offline = true
         } catch {
             self.error = error.localizedDescription
         }
     }
 
+    private func showLocal(_ reading: PurifierState) {
+        state = reading
+        error = nil
+        offline = false
+        viaCloud = false
+        lastSeen = Date()
+    }
+
     /// The router may hand the purifier a new IP after it reconnects. Find it again by device ID
-    /// (or, before the ID is known, by which device accepts our token).
-    private func rediscover() async -> Bool {
+    /// (or, before the ID is known, by which device accepts our token) and return its reading.
+    private func rediscover() async -> PurifierState? {
+        let previous = client
         let token = token, did = UserDefaults.standard.object(forKey: "did") as? Int
         let match = await Task.detached { () -> (ip: String, client: MiIO, state: PurifierState)? in
             for device in MiIO.discover() where did == nil || Int(device.did) == did {
@@ -179,20 +207,16 @@ final class Store {
             }
             return nil
         }.value
-        guard let match else { return false }
+        guard let match, client === previous else { return nil }
         host = match.ip
         UserDefaults.standard.set(host, forKey: "host")
         client = match.client
-        state = match.state
-        offline = false
-        viaCloud = false
-        lastSeen = Date()
-        return true
+        return match.state
     }
 
-    private func refreshViaCloud() async -> Bool {
+    /// False if the cloud couldn't give a reading.
+    private func refreshViaCloud(_ generation: Int) async -> Bool {
         guard let remote else { return false }
-        let generation = writeGeneration
         do {
             let cloud = XiaomiCloud(session: remote.session)
             var online: Bool?
@@ -239,6 +263,7 @@ final class Store {
         apply(&next)
         state = next  // optimistic; the refresh below corrects it if the purifier disagrees
         writeGeneration += 1
+        let remote = remote, viaCloud = viaCloud  // of the purifier on screen when the change was made
         Task {
             var failure: String?
             var usedCloud = false
@@ -249,10 +274,17 @@ final class Store {
                 } else {
                     do {
                         try await Task.detached { try client.set(prop, value) }.value
-                    } catch MiIOError.timeout where remote != nil {
-                        let remote = remote!
-                        usedCloud = true
-                        try await XiaomiCloud(session: remote.session).set(prop, value, did: remote.did, server: remote.server)
+                    } catch MiIOError.timeout {
+                        // It may have a new IP, which a refresh may already have found.
+                        if self.client === client { _ = await rediscover() }
+                        if let moved = self.client, moved !== client, moved.token == client.token {
+                            try await Task.detached { try moved.set(prop, value) }.value
+                        } else if let remote {
+                            usedCloud = true
+                            try await XiaomiCloud(session: remote.session).set(prop, value, did: remote.did, server: remote.server)
+                        } else {
+                            throw MiIOError.timeout
+                        }
                     }
                 }
                 log.notice("Set \(prop.rawValue, privacy: .public) to \(String(describing: value), privacy: .public) (\(usedCloud ? "cloud" : "local", privacy: .public))")
@@ -592,7 +624,7 @@ struct SetupView: View {
                 HStack {
                     Button("Cancel", action: store.cancelLogin).buttonStyle(.link).font(.caption)
                     Spacer()
-                    Button("Connect", action: store.connect).keyboardShortcut(.defaultAction)
+                    Button("Connect") { store.connect(manual: true) }.keyboardShortcut(.defaultAction)
                 }
             }
         }
