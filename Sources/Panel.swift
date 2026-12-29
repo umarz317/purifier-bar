@@ -18,7 +18,7 @@ struct Panel: View {
                 Dashboard(store: store, state: state)
             } else if store.error == nil {
                 Header(store: store) {}
-                AirDial(pm25: nil) { ProgressView() }
+                AirDial(pm25: nil, motion: .searching) { Color.clear.accessibilityElement().accessibilityLabel("Connecting") }
             }
             if let error = store.error {
                 Label { Text(error) } icon: {
@@ -62,7 +62,7 @@ struct Dashboard: View {
             }
         }
 
-        AirDial(pm25: state.pm25, active: state.power) {
+        AirDial(pm25: state.pm25, motion: state.power ? .running(fan: airflow) : .still) {
             Text("\(state.pm25)")
                 .font(.system(size: state.pm25 > 99 ? 48 : 60, weight: .semibold, design: .rounded))
                 .monospacedDigit()
@@ -110,14 +110,26 @@ struct Dashboard: View {
                     store.set(.childLock, !state.childLock) { $0.childLock.toggle() }
                 }
                 Spacer()
-                Label("\(state.filterLife)%", systemImage: state.filterLife < 10 ? "exclamationmark.triangle.fill" : "air.purifier")
-                    .font(.system(.body, design: .rounded).weight(.medium))
-                    .foregroundStyle(state.filterLife < 10 ? AirBand.red.color : .primary)
-                    .help("Filter life left")
-                    .accessibilityLabel("Filter life: \(state.filterLife)%")
+                HStack(spacing: 7) {
+                    FilterGlyph(life: Double(state.filterLife) / 100)
+                    Text("\(state.filterLife)%").font(.system(.body, design: .rounded).weight(.medium)).monospacedDigit()
+                }
+                .foregroundStyle(state.filterLife < 10 ? AirBand.red.color : .primary)
+                .help("Filter life left")
+                .accessibilityElement()
+                .accessibilityLabel("Filter life: \(state.filterLife)%")
             }
         }
         .disabled(!state.power)
+    }
+
+    /// How fast the dots move. The purifier doesn't report its fan speed in Auto, but it follows the pollution.
+    private var airflow: Double {
+        switch state.mode {
+        case 1: 0
+        case 2: 0.1 + 0.9 * fan / 14  // follows the slider while it's dragged
+        default: 0.25 + 0.6 * min(Double(state.pm25) / 150, 1)
+        }
     }
 
     private var brightness: Int { min(max(state.brightness, 0), 2) }
@@ -210,6 +222,29 @@ private struct IconButton: View {
     }
 }
 
+/// The purifier's round filter seen from above: pleats around a core. They fade clockwise as it wears out.
+private struct FilterGlyph: View {
+    let life: Double
+
+    var body: some View {
+        Canvas { context, size in
+            let pleats = 16, center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let left = Int((min(max(life, 0), 1) * Double(pleats)).rounded(.up))
+            context.stroke(Path(ellipseIn: CGRect(x: center.x - 3.6, y: center.y - 3.6, width: 7.2, height: 7.2)),
+                           with: .foreground, lineWidth: 1.4)
+            for i in 0..<pleats {
+                let angle = (Double(i) + 0.5) / Double(pleats) * 2 * .pi - .pi / 2
+                var pleat = Path()
+                pleat.move(to: CGPoint(x: center.x + cos(angle) * 5.4, y: center.y + sin(angle) * 5.4))
+                pleat.addLine(to: CGPoint(x: center.x + cos(angle) * 9, y: center.y + sin(angle) * 9))
+                context.opacity = i < left ? 1 : 0.3
+                context.stroke(pleat, with: .foreground, lineWidth: 1.7)
+            }
+        }
+        .frame(width: 20, height: 20)
+    }
+}
+
 private extension View {
     /// Segmented pickers hug their labels unless told otherwise, which needs macOS 26.
     @ViewBuilder func fillWidth() -> some View {
@@ -243,51 +278,6 @@ enum AirBand {
             let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
             return NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
         })
-    }
-}
-
-/// The app icon's particles as a gauge around the reading. `pm25` is nil when there's no reading.
-private struct AirDial<Center: View>: View {
-    let pm25: Int?
-    var active = true
-    @ViewBuilder let center: Center
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            AirDots(level: min(Double(pm25 ?? 0) / 150, 1))
-                .fill(pm25 != nil && active ? AnyShapeStyle(AirBand(pm25: pm25!).color) : AnyShapeStyle(.tertiary))
-                .accessibilityHidden(true)
-            center
-        }
-        .frame(width: 208, height: 208)
-        .frame(maxWidth: .infinity)
-        .animation(reduceMotion ? nil : .smooth, value: pm25)
-    }
-}
-
-/// Dirty air in on the left, clean air out on the right: the dots grow with the pollution level (0...1).
-private struct AirDots: Shape {
-    var level: Double
-    var animatableData: Double {
-        get { level }
-        set { level = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let n = 15, step = rect.width / Double(n)
-        var path = Path()
-        for row in 0..<n {
-            for col in 0..<n {
-                let p = CGPoint(x: rect.minX + step * (Double(col) + 0.5), y: rect.minY + step * (Double(row) + 0.5))
-                let distance = hypot(p.x - rect.midX, p.y - rect.midY) / (rect.width / 2)
-                guard distance > 0.58, distance < 0.98 else { continue }  // the hole holds the reading
-                let across = Double(col) / Double(n - 1)
-                let r = step * (0.12 + 0.33 * pow(max(level, 0), 0.6) * (1 - 0.75 * across))
-                path.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-            }
-        }
-        return path
     }
 }
 
